@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "enabledManagers": ["dockerfile"],
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "packageRules": [
+    {
+      "description": "Monitor and update Confluent Kafka REST base image",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["confluentinc/cp-kafka-rest"],
+      "groupName": "Kafka REST Image Updates"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "PYTHON_ISOLATE_WORKER_DEPENDENCIES": "1",
+
+    "TASKHUB_NAME": "saga-demo-hub",
+    "SAGA_QUEUE_NAME": "saga-trigger-queue",
+
+    "ServiceBusConnection__fullyQualifiedNamespace": "sb-cb-saga-dev.servicebus.windows.net",
+    "DURABLE_TASK_SCHEDULER_CONNECTION_STRING": "Endpoint=https://dts-cb-saga-dev.canadacentral.durabletask.io;Authentication=DefaultAzureCredential"
+  }
+}

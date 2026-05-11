@@ -1,0 +1,54 @@
+name: Renovate-Bot-$(Date:yyyyMMdd)
+
+# Run every night at 9:00 AM UTC
+schedules:
+  - cron: "30 9 * * *"
+    displayName: "Nightly Renovate Run"
+    branches:
+      include:
+        - dev
+    always: true
+
+# Also allow manual triggering
+trigger: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: 'Renovate-Group'
+
+steps:
+  - checkout: self
+    persistCredentials: true
+
+  - task: NodeTool@0
+    displayName: 'Install Node.js'
+    inputs:
+      versionSpec: '20.x'
+
+  - script: |
+      # Validate the config first to catch syntax errors
+      npx --yes --package renovate renovate-config-validator
+
+      # Run Renovate
+      npx --yes --package renovate renovate
+    displayName: "Run Renovate"
+    env:
+      # Connection Settings
+      RENOVATE_PLATFORM: 'azure'
+      RENOVATE_ENDPOINT: '$(System.CollectionUri)'
+
+      # FIX: Use the full name with spaces.
+      # Renovate handles the escaping internally if passed as an env var.
+      RENOVATE_REPOSITORIES: 'Core Banking/CoreBanking-WebApp'
+
+      # Authentication
+      # Ensure RENOVATE_PAT has 'Code (Read & Write)' and 'Project & Team (Read)' scopes
+      RENOVATE_TOKEN: '$(RENOVATE_PAT)'
+      GITHUB_COM_TOKEN: '$(GITHUB_PAT)'
+
+      # Execution Logic
+      RENOVATE_ONBOARDING: 'false'
+      RENOVATE_BASE_BRANCHES: '["dev"]'
+      LOG_LEVEL: 'debug'

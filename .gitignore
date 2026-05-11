@@ -1,0 +1,25 @@
+# Terraform state files
+*.tfstate
+*.tfstate.backup
+
+# Crash logs
+crash.log
+
+# Terraform directories
+.terraform/
+
+# Sensitive files (if any)
+*.tfvars.secret
+*.auto.tfvars
+
+# Local override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Ignore plan files
+*.tfplan
+
+# Azure Functions local settings (contains dev secrets)
+local.settings.json

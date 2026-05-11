@@ -1,0 +1,441 @@
+name: webapp-deploy-$(Date:yyyyMMdd)$(Rev:.r)
+
+pr:
+  branches:
+    include:
+      - uat
+      - main
+  paths:
+    include:
+      - azure-pipelines-webapp.yml
+      - environments/**
+      - app/**
+      - modules/api-management/policies/**
+
+trigger:
+  branches:
+    include:
+      - dev
+      - uat
+      - main
+  paths:
+    include:
+      - azure-pipelines-webapp.yml
+      - environments/**
+      - app/**
+      - modules/api-management/policies/**
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+- name: TF_VERSION
+  value: '1.14.0'
+- name: TF_IN_AUTOMATION
+  value: 'true'
+- name: TF_INPUT
+  value: 'false'
+- name: TF_PLUGIN_CACHE_DIR
+  value: '$(Pipeline.Workspace)/.terraform.d/plugin-cache'
+
+# Dynamic Variable Group Mapping
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/dev') }}:
+  - name: ENV_NAME
+    value: 'dev'
+  - name: ACR_SERVICE_CONNECTION
+    value: 'ACR-LandingZone-SC'
+  - name: ACR_NAME
+    value: 'gbclzoneacr'
+  - group: 'CB-WebApp-DEV'
+
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/uat') }}:
+  - name: ENV_NAME
+    value: 'uat'
+  - name: ACR_SERVICE_CONNECTION
+    value: 'ACR-LandingZone-SC'
+  - name: ACR_NAME
+    value: 'gbclzoneacr'
+  - group: 'CB-WebApp-UAT'
+
+stages:
+# ===========================
+# Build & Push Multi-Images
+# ===========================
+- stage: Build
+  displayName: "Build and Push Multi-Images"
+  jobs:
+    - job: DockerBuild
+      steps:
+        - checkout: self
+          fetchDepth: 0
+
+        # 1) Calculate content-hash based tags, check ACR, and handle force rebuilds
+        - task: AzureCLI@2
+          name: CheckChanges
+          displayName: "Calculate Hashes & Check ACR"
+          inputs:
+            azureSubscription: $(AZURE_SUBSCRIPTION)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -e
+
+              check_app() {
+                  APP_KEY=$1       # e.g., WEBAPP
+                  FOLDER_PATH=$2   # e.g., app/webapp/runtime-image
+                  REPO_NAME=$3     # e.g., lzone-webapp
+                  DEPENDS_ON=$4    # Optional: e.g., app/webapp/base-image
+
+                  # Get the hash of the target folder
+                  FOLDER_HASH=$(git rev-parse HEAD:$FOLDER_PATH)
+
+                  # If this app depends on a base image, combine their hashes!
+                  if [ -n "$DEPENDS_ON" ]; then
+                    DEP_HASH=$(git rev-parse HEAD:$DEPENDS_ON)
+                    # Create a composite hash using both folders
+                    CONTENT_HASH=$(echo -n "${DEP_HASH}${FOLDER_HASH}" | sha1sum | awk '{print $1}')
+                  else
+                    CONTENT_HASH=$FOLDER_HASH
+                  fi
+
+                  SHORT_HASH=${CONTENT_HASH:0:10}
+                  TAG="v-$SHORT_HASH"
+
+                  echo "[$APP_KEY] Folder: $FOLDER_PATH -> Tag: $TAG"
+
+                  # Export the tag for later stages (Terraform)
+                  echo "##vso[task.setvariable variable=TAG_$APP_KEY;isOutput=true]$TAG"
+
+                  # Check if tag exists in ACR
+                  echo "Checking ACR for $REPO_NAME:$TAG..."
+                  EXISTS=$(az acr repository show-tags -n $(ACR_NAME) --repository $REPO_NAME --query "[?@=='$TAG']" -o tsv 2>/dev/null || true)
+
+                  if [ -z "$EXISTS" ]; then
+                    echo "Image $REPO_NAME:$TAG missing in ACR. Enabling build."
+                    echo "##vso[task.setvariable variable=BUILD_$APP_KEY]true"
+                  else
+                    echo "Image $REPO_NAME:$TAG exists in ACR. Skipping build."
+                    echo "##vso[task.setvariable variable=BUILD_$APP_KEY]false"
+                  fi
+              }
+
+              # Skip-if-unchanged check for a Function App (zip-deploy pattern).
+              # Compares git folder hash against the Function App's `deploymentHash` tag.
+              check_function_app_tag() {
+                  APP_KEY=$1          # e.g., SAGA_FUNCTION
+                  FOLDER_PATH=$2      # e.g., app/saga-demo-function
+                  FUNC_APP_NAME=$3    # e.g., func-esb-saga-dev
+                  RG_NAME=$4          # e.g., rg-esb-saga-dev
+
+                  FOLDER_HASH=$(git rev-parse HEAD:$FOLDER_PATH)
+                  SHORT_HASH=${FOLDER_HASH:0:10}
+                  TAG="v-$SHORT_HASH"
+
+                  echo "[$APP_KEY] Folder: $FOLDER_PATH -> Tag: $TAG"
+                  echo "##vso[task.setvariable variable=TAG_$APP_KEY;isOutput=true]$TAG"
+
+                  DEPLOYED_HASH=$(az functionapp show -g "$RG_NAME" -n "$FUNC_APP_NAME" --query "tags.deploymentHash" -o tsv 2>/dev/null || echo "")
+
+                  if [ "$DEPLOYED_HASH" = "$TAG" ]; then
+                    echo "Function App '$FUNC_APP_NAME' already at $TAG. Skipping build + deploy."
+                    # BUILD_* (regular) for SAME-stage task conditions (ArchiveFiles, publish)
+                    echo "##vso[task.setvariable variable=BUILD_$APP_KEY]false"
+                    # SHOULD_DEPLOY_* (output, different name) for CROSS-stage (DeploySagaFunction)
+                    echo "##vso[task.setvariable variable=SHOULD_DEPLOY_$APP_KEY;isOutput=true]false"
+                  else
+                    echo "Deployed hash='$DEPLOYED_HASH', current=$TAG. Build + deploy needed."
+                    echo "##vso[task.setvariable variable=BUILD_$APP_KEY]true"
+                    echo "##vso[task.setvariable variable=SHOULD_DEPLOY_$APP_KEY;isOutput=true]true"
+                  fi
+              }
+
+              # Run checks. Notice how we pass the base image folder as a 4th argument to WEBAPP!
+              check_app "KAFKA_PROXY" "app/kafka-proxy" "kafka-proxy"
+              check_function_app_tag "SAGA_FUNCTION" "app/saga-demo-function" "func-esb-saga-$(ENV_NAME)" "rg-esb-saga-$(ENV_NAME)"
+              ##check_app "CB_WEBAPP_BASE" "app/cb-webapp/base-image" "cb-webapp-base"
+              # Pass the base-image as the 4th argument so the runtime depends on it
+              ##check_app "CB_WEBAPP" "app/cb-webapp/runtime-image" "cb-webapp" "app/cb-webapp/base-image"
+
+        # Enable Buildx (BuildKit) for ARG before FROM and better caching
+        - script: |
+            set -e
+            docker buildx create --use --name builder || true
+            docker buildx use builder
+            docker buildx inspect --bootstrap || true
+          displayName: "Enable Buildx (BuildKit)"
+
+        # Build Kafka-aware Proxy (grepplabs/kafka-proxy) — only if BUILD_KAFKA_PROXY is true
+        - task: Docker@2
+          displayName: "Build Kafka Proxy (Metadata-Rewriting)"
+          condition: eq(variables['BUILD_KAFKA_PROXY'], 'true')
+          inputs:
+            containerRegistry: $(ACR_SERVICE_CONNECTION)
+            repository: 'kafka-proxy'
+            command: 'buildAndPush'
+            Dockerfile: 'app/kafka-proxy/Dockerfile'
+            buildContext: 'app/kafka-proxy'
+            tags: $(CheckChanges.TAG_KAFKA_PROXY)
+
+        # Package the SAGA demo Python function as a zip (for Flex Consumption zip-deploy)
+        # Skipped when CheckChanges finds the Function App already at this hash.
+        - task: ArchiveFiles@2
+          displayName: "Package SAGA Function (zip)"
+          condition: eq(variables['BUILD_SAGA_FUNCTION'], 'true')
+          inputs:
+            rootFolderOrFile: 'app/saga-demo-function'
+            includeRootFolder: false
+            archiveType: 'zip'
+            archiveFile: '$(Build.ArtifactStagingDirectory)/saga-demo-function.zip'
+            replaceExistingArchive: true
+
+        - publish: '$(Build.ArtifactStagingDirectory)/saga-demo-function.zip'
+          artifact: saga-demo-function
+          displayName: "Publish SAGA Function artifact"
+          condition: eq(variables['BUILD_SAGA_FUNCTION'], 'true')
+
+        ## 2. Build CB-Webapp BASE
+        #- task: Docker@2
+        #  displayName: "Build CB base (cb-webapp-base)"
+        #  condition: eq(variables['BUILD_CB_WEBAPP_BASE'], 'true')
+        #  env:
+        #    DOCKER_BUILDKIT: '1'
+        #  inputs:
+        #    containerRegistry: $(ACR_SERVICE_CONNECTION)
+        #    repository: 'cb-webapp-base'
+        #    command: 'buildAndPush'
+        #    Dockerfile: 'app/cb-webapp/base-image/Dockerfile'
+        #    buildContext: 'app/cb-webapp/base-image'
+        #    tags: |
+        #      $(CheckChanges.TAG_CB_WEBAPP_BASE)
+        #      latest
+        ## 3.1 Build CB-Webapp RUNTIME
+        #- task: Docker@2
+        #  displayName: "Build CB-Webapp (runtime)"
+        #  condition: eq(variables['BUILD_CB_WEBAPP'], 'true')
+        #  env:
+        #    DOCKER_BUILDKIT: '1'
+        #  inputs:
+        #    containerRegistry: $(ACR_SERVICE_CONNECTION)
+        #    repository: 'cb-webapp'
+        #    command: 'build'
+        #    Dockerfile: 'app/cb-webapp/runtime-image/Dockerfile'
+        #    buildContext: 'app/cb-webapp/runtime-image'
+        #    arguments: "--build-arg BASE_IMAGE=$(ACR_NAME).azurecr.io/cb-webapp-base:$(CheckChanges.TAG_CB_WEBAPP_BASE)"
+        #    tags: $(CheckChanges.TAG_CB_WEBAPP)
+        ## 3.2 Push CB-Webapp RUNTIME
+        #- task: Docker@2
+        #  displayName: "Push CB-Webapp (runtime)"
+        #  condition: eq(variables['BUILD_CB_WEBAPP'], 'true')
+        #  inputs:
+        #    containerRegistry: $(ACR_SERVICE_CONNECTION)
+        #    repository: 'cb-webapp'
+        #    command: 'push'
+        #    tags: $(CheckChanges.TAG_CB_WEBAPP)
+
+# ===========================
+# Plan Stage
+# ===========================
+- stage: Plan
+  displayName: "Plan (${{ variables.ENV_NAME }})"
+  dependsOn: Build
+  variables:
+    # Map the variables from the Build stage
+    TAG_KAFKA_PROXY: $[ stageDependencies.Build.DockerBuild.outputs['CheckChanges.TAG_KAFKA_PROXY'] ]
+  jobs:
+    - job: terraformPlan
+      steps:
+        - checkout: self
+        - script: |
+            echo "ENV_NAME = $(ENV_NAME)"
+            echo "Build.Reason = $(Build.Reason)"
+            echo "Build.SourceBranch = $(Build.SourceBranch)"
+            echo "Kafka Proxy Tag: $(TAG_KAFKA_PROXY)"
+          displayName: "Debug Variables"
+        - task: AzureCLI@2
+          displayName: "Terraform Plan"
+          inputs:
+            azureSubscription: $(AZURE_SUBSCRIPTION)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -euo pipefail
+              az account show -o table
+
+              # Install Terraform
+              mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+              curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+              sudo unzip -o tf.zip -d /usr/local/bin
+              rm tf.zip
+              terraform -version
+
+              cd environments/$(ENV_NAME)
+              terraform init -input=false -lock-timeout=300s -backend-config="backend-$(ENV_NAME).conf"
+              terraform fmt -check
+              terraform validate
+              terraform plan -input=false -lock-timeout=300s \
+                -var="image_tags={kafka_proxy=\"$(TAG_KAFKA_PROXY)\"}" \
+                -var-file="$(ENV_NAME).tfvars" \
+                -out tfplan.$(ENV_NAME).plan
+              terraform show -no-color tfplan.$(ENV_NAME).plan > tfplan.$(ENV_NAME).txt
+          env:
+            TF_VAR_subscription_id: $(subscription_id)
+            TF_VAR_tenant_id: $(tenant_id)
+
+        - publish: environments/$(ENV_NAME)/tfplan.$(ENV_NAME).plan
+          artifact: tfplan-$(ENV_NAME)
+          displayName: "Publish plan"
+
+        - publish: environments/$(ENV_NAME)/tfplan.$(ENV_NAME).txt
+          artifact: tfplan-$(ENV_NAME)-text
+          displayName: "Publish Plan Text"
+
+# ===========================
+# Apply Stage (Approval Required)
+# ===========================
+- stage: Apply
+  displayName: "Apply (${{ variables.ENV_NAME }})"
+  dependsOn: Plan
+  condition: and(succeeded('Plan'), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+    - deployment: applyTerraform
+      displayName: "Terraform Apply"
+      environment: 'cb-webapp-${{ variables.ENV_NAME }}'
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: self
+              - script: |
+                  echo "ENV_NAME = $(ENV_NAME)"
+                  echo "Build.Reason = $(Build.Reason)"
+                  echo "Build.SourceBranch = $(Build.SourceBranch)"
+                displayName: "Debug Variables"
+              - download: current
+                artifact: tfplan-${{ variables.ENV_NAME }}
+                displayName: "Download Approved Plan"
+              - task: AzureCLI@2
+                displayName: "Apply Approved Plan"
+                inputs:
+                  azureSubscription: $(AZURE_SUBSCRIPTION)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    az account show -o table
+
+                    # Install Terraform
+                    mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+                    curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+                    sudo unzip -o tf.zip -d /usr/local/bin
+                    rm tf.zip
+                    terraform -version
+
+                    cd environments/$(ENV_NAME)
+                    terraform init -input=false -lock-timeout=300s -backend-config="backend-$(ENV_NAME).conf"
+                    terraform apply -input=false -auto-approve "$(Pipeline.Workspace)/tfplan-$(ENV_NAME)/tfplan.$(ENV_NAME).plan"
+                env:
+                  TF_VAR_subscription_id: $(subscription_id)
+                  TF_VAR_tenant_id: $(tenant_id)
+
+# ===========================
+# Deploy SAGA Function (zip-deploy to Flex Consumption)
+# Skipped entirely when the Function App's deploymentHash tag matches the current folder hash.
+# ===========================
+- stage: DeploySagaFunction
+  displayName: "Deploy SAGA Function (${{ variables.ENV_NAME }})"
+  dependsOn:
+    - Build
+    - Apply
+  condition: |
+    and(
+      succeeded('Apply'),
+      ne(variables['Build.Reason'], 'PullRequest'),
+      eq(dependencies.Build.outputs['DockerBuild.CheckChanges.SHOULD_DEPLOY_SAGA_FUNCTION'], 'true')
+    )
+  variables:
+    TAG_SAGA_FUNCTION: $[ stageDependencies.Build.DockerBuild.outputs['CheckChanges.TAG_SAGA_FUNCTION'] ]
+  jobs:
+    - deployment: deploySagaFunction
+      displayName: "Zip-deploy SAGA function"
+      environment: 'cb-webapp-${{ variables.ENV_NAME }}'
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - download: current
+                artifact: saga-demo-function
+                displayName: "Download SAGA Function artifact"
+
+              - task: AzureCLI@2
+                displayName: "Deploy SAGA Function zip + write deploymentHash tag"
+                inputs:
+                  azureSubscription: $(AZURE_SUBSCRIPTION)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -uo pipefail
+                    az account show -o table
+
+                    FUNC_APP="func-esb-saga-$(ENV_NAME)"
+                    RG="rg-esb-saga-$(ENV_NAME)"
+                    ZIP_PATH="$(Pipeline.Workspace)/saga-demo-function/saga-demo-function.zip"
+                    TAG="$(TAG_SAGA_FUNCTION)"
+
+                    echo "Deploying $ZIP_PATH to $FUNC_APP in $RG (target tag: $TAG)"
+                    ls -la "$(Pipeline.Workspace)/saga-demo-function/"
+
+                    # Deploy — SCM returns 202 (async). The health check at the end of the
+                    # command can hang for up to 25 minutes on Flex Consumption waiting for
+                    # host key fetch. We cap it at 60s: the zip is uploaded well within that
+                    # window; the timeout just kills the post-deploy wait, not the upload itself.
+                    set +e
+                    timeout 60s az functionapp deployment source config-zip \
+                      --resource-group "$RG" \
+                      --name "$FUNC_APP" \
+                      --src "$ZIP_PATH"
+                    DEPLOY_EXIT=$?
+                    set -e
+
+                    if [ $DEPLOY_EXIT -eq 124 ]; then
+                      echo "Upload complete. Post-deploy health check timed out (expected on Flex Consumption)."
+                    elif [ $DEPLOY_EXIT -ne 0 ]; then
+                      echo "WARN: az CLI returned $DEPLOY_EXIT (post-deploy check). Zip was still uploaded."
+                    fi
+
+                    # Give the platform a moment to process the zip, then list the functions
+                    # as a strict, bulletproof verification check.
+                    SUCCESS=false
+                    for attempt in 1 2 3 4 5; do
+                      sleep 15
+                      FUNCTIONS=$(az functionapp function list \
+                        --resource-group "$RG" --name "$FUNC_APP" \
+                        --query "[].name" -o tsv 2>/dev/null || echo "")
+                        
+                      if [ -n "$FUNCTIONS" ]; then
+                        echo "Deployed functions (attempt $attempt):"
+                        echo "$FUNCTIONS"
+                        SUCCESS=true
+                        break
+                      fi
+                      echo "Attempt $attempt: functions not yet registered, retrying..."
+                    done
+                    
+                    # THE BULLETPROOF CHECK: Fail the pipeline if functions never loaded
+                    if [ "$SUCCESS" = false ]; then
+                      echo "ERROR: Deployment uploaded, but functions failed to register or boot up."
+                      exit 1
+                    fi
+
+                    # Write deploymentHash tag so future pipeline runs can skip when unchanged.
+                    # If $FUNC_APP doesn't exist, the id lookup fails — implicit sanity check.
+                    echo "Tagging $FUNC_APP with deploymentHash=$TAG"
+                    RESOURCE_ID=$(az functionapp show -g "$RG" -n "$FUNC_APP" --query id -o tsv)
+                    az tag update \
+                      --resource-id "$RESOURCE_ID" \
+                      --operation merge \
+                      --tags "deploymentHash=$TAG"
+
+                    # Restart the function app to pick up the latest app_settings/identity
+                    # config (ensures AzureWebJobsStorage MI auth takes effect immediately).
+                    echo "Restarting $FUNC_APP..."
+                    az functionapp restart -g "$RG" -n "$FUNC_APP"
